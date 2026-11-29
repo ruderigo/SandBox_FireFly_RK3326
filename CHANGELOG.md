@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.9.17 (sandbox)
+Build 90 (Stump 1.0.0-beta.90).
+- **A message sent over LoRa reaches the handheld at once when a Stump with
+  a radio is on the same Wi-Fi.** Until now the handheld, on a home Wi-Fi
+  with a Stump, had no Reticulum link to it: a message sent from the park
+  over LoRa stopped at the Stump, went to the propagation node, and arrived
+  at the handheld's next fetch, up to 30 minutes later. A Stump from
+  1.0.0-beta.90 has a *door*: it takes Reticulum over UDP from the apps on
+  its Wi-Fi and relays between them and its radio. FireFly opens a link to
+  that door by itself when it finds such a Stump on its network, says hello
+  to it every 20 seconds so the Stump keeps it there, and closes the link
+  when the Stump goes or the network changes. Nothing to set.
+  - NETWORK shows it under INTERFACES as *Stump, over Wi-Fi*
+    (`UDPInterface[Stump/0.0.0.0:4243]`), like any other interface.
+  - Not when another program's `rnsd` runs Reticulum, or with your own
+    Reticulum config: those decide their own interfaces.
+  - A computer Stump has no door: Reticulum's local discovery already does
+    this there.
+  - With several such Stumps on one network, FireFly is at one door.
+- Tests: `tests/run_lan.py`.
+
 ## 0.9.16 (sandbox)
 Build 88 (Stump 1.0.0-beta.88).
 - **Interfaces shown the same way as on FireFly Android and the Stump**

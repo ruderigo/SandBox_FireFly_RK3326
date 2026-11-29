@@ -13,6 +13,7 @@ import RNS
 # RNodeInterface[RNode], TCPInterface[TCP/host:4242].
 LOCAL_NETWORK = "Local network"
 RNODE = "RNode"
+STUMP_DOOR = "Stump"             # the UDP link to a Stump's door: UDPInterface[Stump/0.0.0.0:4243]
 
 
 def tcp_name(n):
@@ -35,7 +36,7 @@ def hidden(stat):
     return name.startswith("I2PInterface[") and stat.get("i2p_connectable") is False
 
 
-_LABELS = (("AutoInterface[", "Local network"), ("RNodeInterface[", "LoRa radio"),
+_LABELS = (("UDPInterface[" + STUMP_DOOR + "/", "Stump, over Wi-Fi"), ("AutoInterface[", "Local network"), ("RNodeInterface[", "LoRa radio"),
            ("RNodeMultiInterface[", "LoRa radio"), ("TCPServerInterface[", "TCP, listening"),
            ("TCPInterface[", "TCP"), ("Shared Instance[", "Shared instance"))
 

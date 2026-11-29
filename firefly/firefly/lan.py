@@ -13,6 +13,11 @@ reads the state, and follows it while it runs:
   their name, LXMF address and web address; FireFly lists them.
 * TCP peers (SETUP -> TCP peers) reconnect by themselves once
   there is a route out; NETWORK shows whether there is one.
+* A Stump with a door (Stump 1.0.0-beta.90: "door" in its STUMP? answer) takes
+  Reticulum over UDP from the apps on its Wi-Fi and relays between them and its
+  radio. FireFly opens a link to that door by itself and says hello to it every
+  20 s, so a message sent over LoRa to this handheld arrives at once instead of
+  waiting at the propagation node for the next sync. Nothing to set.
 """
 import json
 import os
@@ -28,6 +33,13 @@ STUMP_PORT = 4244
 STUMP_SCAN_S = 60.0
 STUMP_WAIT_S = 1.5
 from .ifaces import LOCAL_NETWORK as AUTO_NAME    # Reticulum prints AutoInterface[Local network]
+from .ifaces import STUMP_DOOR as DOOR_NAME        # Reticulum prints UDPInterface[Stump/0.0.0.0:4243]
+
+DOOR_HELLO = b"STUMPDOOR1"   # the Stump answers DOOR_HELLO + b"ACK" (Stump's urns/interfaces/door.py)
+DOOR_HELLO_S = 20.0          # the Stump keeps an app 10 minutes after the last thing it heard from it
+DOOR_GONE_S = 90.0           # no answer for this long: the Stump is gone, the link is closed
+DOOR_RETRY_S = 60.0          # a link that couldn't open is tried again after this
+DOOR_LISTEN_IP = "0.0.0.0"   # the Stump answers at our address on the door's port (tests bind one address)
 
 # Never a LAN: loopback and the virtual interfaces of containers, VPNs and tunnels.
 _IGNORED = ("lo", "dummy", "docker", "veth", "br-", "virbr", "tun", "tap", "ifb", "sit", "ip6", "wg", "p2p")
@@ -119,8 +131,19 @@ def _clean_stump(d):
         return None
     http = [str(u)[:80] for u in (d.get("http") or []) if isinstance(u, str) and u.startswith("http")][:4]
     here = d.get("here") if isinstance(d.get("here"), str) and str(d.get("here")).startswith("http") else ""
+    door = d.get("door")
+    door = door if isinstance(door, int) and not isinstance(door, bool) and 1024 <= door <= 65535 else 0
     return {"name": str(d.get("name", "Stump"))[:32], "lxmf": lxmf.lower(), "release": str(d.get("release", ""))[:32],
-            "http": http, "here": here[:80] or (http[0] if http else ""), "seen": time.time()}
+            "http": http, "here": here[:80] or (http[0] if http else ""), "door": door, "seen": time.time()}
+
+
+def _host_of(url):
+    """The IPv4 address in 'http://192.168.0.173/' (a STUMP? answer's "here"), or None."""
+    host = str(url).partition("://")[2].split("/")[0].split(":")[0]
+    parts = host.split(".")
+    if len(parts) == 4 and all(p.isdigit() and int(p) < 256 for p in parts):
+        return host
+    return None
 
 
 def find_stumps(targets, wait=STUMP_WAIT_S, port=STUMP_PORT):
@@ -164,6 +187,13 @@ class LanManager:
         self.auto = None               # the AutoInterface FireFly attached
         self.adopted = frozenset()     # the interfaces it was made for
         self.stumps = {}               # lxmf hex -> STUMP? answer
+        self.door = None               # the UDP link to a Stump's door, and which door
+        self.door_at = None            # (stump lxmf, ip, port)
+        self.door_sock = None          # where the hellos go from and their answers come back
+        self.door_hello = 0.0          # when the last hello went
+        self.door_ack = 0.0            # when the Stump last answered one
+        self.door_opened = 0.0
+        self.door_retry_at = 0.0       # a link that couldn't open: not before this
         self.last_scan = 0.0
         self.changes = 0               # network changes seen (for tests and the log)
         self.wake = threading.Event()
@@ -177,6 +207,7 @@ class LanManager:
         self.running = False
         self.wake.set()
         self._detach()
+        self._close_door()
 
     def poke(self):
         """Settings changed or the user asked: look again now."""
@@ -230,6 +261,10 @@ class LanManager:
                     del self.stumps[k]
             self.stumps.update(found)
         try:
+            self._tick_door(changed)
+        except Exception as e:
+            RNS.log(f"Stump door: {e}", RNS.LOG_WARNING)
+        try:
             self.core.sync_web(self.stumps)            # chat with them over Wi-Fi
         except Exception as e:
             RNS.log(f"Stumps over Wi-Fi: {e}", RNS.LOG_WARNING)
@@ -268,8 +303,9 @@ class LanManager:
 
     @staticmethod
     def _discard(iface):
-        """Shut an AutoInterface down and take it, and what it spawned, out of Reticulum."""
-        for peer in list(getattr(iface, "spawned_interfaces", {}).values()):
+        """Shut an interface FireFly attached down and take it, and what it spawned, out of
+        Reticulum."""
+        for peer in list((getattr(iface, "spawned_interfaces", None) or {}).values()):
             try:
                 peer.detach()
                 RNS.Transport.remove_interface(peer)
@@ -283,6 +319,105 @@ class LanManager:
             RNS.Transport.remove_interface(iface)
         except Exception:
             pass
+
+    # ---------------------------------------------------------------- a Stump's door
+    def _door_wanted(self):
+        """(lxmf, ip, port) of the Stump whose door to be at, or None. The one we're at while
+        it is still there; else the first by address, so every start picks the same."""
+        if self.core.shared_instance or not self.core.settings["managed_config"]:
+            return None
+        doors = {}
+        for lx, st in self.stumps.items():
+            ip = _host_of(st.get("here") or "")
+            if st.get("door") and ip:
+                doors[lx] = (lx, ip, int(st["door"]))
+        if self.door_at and doors.get(self.door_at[0]) == self.door_at:
+            return self.door_at
+        return doors[min(doors)] if doors else None
+
+    def _tick_door(self, network_changed):
+        want = self._door_wanted()
+        now = time.time()
+        if self.door is not None and (network_changed or want != self.door_at or getattr(self.door, "detached", False)):
+            self._close_door()
+        if self.door is not None and now - max(self.door_ack, self.door_opened) > DOOR_GONE_S:
+            RNS.log(f"Stump door at {self.door_at[1]} no longer answers: link closed")
+            self.stumps.pop(self.door_at[0], None)       # asked again at the next scan
+            self.last_scan = 0.0
+            self._close_door()
+            want = None
+        if self.door is None and want and now >= self.door_retry_at:
+            self._open_door(want)
+        if self.door is not None:
+            self._hello(now)
+
+    def _open_door(self, at):
+        from RNS.Interfaces.UDPInterface import UDPInterface
+        lx, ip, port = at
+        iface = None
+        import socketserver
+        reuse = socketserver.UDPServer.allow_reuse_address
+        try:
+            # The port may still be held by a copy of an earlier link's socket: Reticulum's and
+            # LXMF's stamp workers are forked from this process and inherit what was open then,
+            # for as long as they run (minutes). Without this, opening the link again after a
+            # network change failed with "Address already in use" until they ended.
+            socketserver.UDPServer.allow_reuse_address = True
+            try:
+                iface = UDPInterface(RNS.Transport, {"name": DOOR_NAME, "listen_ip": DOOR_LISTEN_IP, "listen_port": port,
+                                                     "forward_ip": ip, "forward_port": port})
+            finally:
+                socketserver.UDPServer.allow_reuse_address = reuse
+            self.core.reticulum._add_interface(iface)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setblocking(False)
+        except Exception as e:
+            RNS.log(f"Stump door at {ip}:{port} could not be opened: {e}", RNS.LOG_WARNING)
+            if iface is not None:
+                self._discard(iface)          # registered before it failed: no stray row
+            self.door_retry_at = time.time() + DOOR_RETRY_S
+            return
+        self.door, self.door_at, self.door_sock = iface, at, sock
+        self.door_opened, self.door_hello, self.door_ack = time.time(), 0.0, 0.0
+        RNS.log(f"At the door of Stump {self.stumps.get(lx, {}).get('name', '')} ({ip}:{port}): "
+                "what its radio hears for us comes straight here")
+        self._hello(time.time())
+        try:
+            self.core.on_interface_online()     # announce: the Stump relays it, the mesh finds a route here
+        except Exception:
+            pass
+
+    def _hello(self, now):
+        """Says hello every DOOR_HELLO_S (the Stump keeps us at its door), and notes its answers."""
+        sock = self.door_sock
+        if sock is None:
+            return
+        try:
+            while True:
+                data, addr = sock.recvfrom(64)
+                if data.startswith(DOOR_HELLO + b"ACK") and addr[0] == self.door_at[1]:
+                    self.door_ack = now
+        except (BlockingIOError, InterruptedError):
+            pass
+        except OSError:
+            pass
+        if now - self.door_hello >= DOOR_HELLO_S:
+            self.door_hello = now
+            try:
+                sock.sendto(DOOR_HELLO, (self.door_at[1], self.door_at[2]))
+            except OSError:
+                pass
+
+    def _close_door(self):
+        iface, sock = self.door, self.door_sock
+        self.door = self.door_at = self.door_sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if iface is not None:
+            self._discard(iface)
 
     # ---------------------------------------------------------------- for the screen
     def summary(self):
