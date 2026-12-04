@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.9.18 (sandbox)
+- **Private messages on a Stump: one thread per person.** Until now every
+  private message on a Stump, from everyone, was in one *DMs* pane, and a
+  reply went to whoever wrote the selected line. Now, after the rooms, each
+  person has a pill (**DM·zoe 2**, with how many are new) and a thread with
+  only what the two of you wrote, without `[DM] <zoe>:` or `/msg` on each
+  line. A or START always answers that person.
+- **+ new DM**, the last pill: A lists who is in your room now (FireFly asks
+  the Stump `/names` once, one round trip) and who else the Stump has shown
+  you, newest first, with where and when ("wrote in #main · 12m"). Pick one,
+  or type a name. A Stump lists who is present per room only, so people in
+  other rooms show as *seen*.
+- **Write directly**, in a person's thread (Y): when this handheld has heard
+  their FireFly, it opens the ordinary chat with them, off the Stump. A Stump
+  names a FireFly from its display name, adding a tag made from its address
+  when the name is taken (`Rod-k7q2`): a tagged name can only be that
+  address, so it opens at once; a plain name is only a display name, which
+  anyone can announce, so FireFly asks first and shows the address to check.
+- Tests: `tests/run_dm_threads.py` (and `tests/run_rooms.py` updated).
+
 ## 0.9.17 (sandbox)
 Build 90 (Stump 1.0.0-beta.90).
 - **A message sent over LoRa reaches the handheld at once when a Stump with
