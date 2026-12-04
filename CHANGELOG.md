@@ -1,6 +1,8 @@
 # Changelog
 
 ## 0.9.18 (sandbox)
+Build 95 (Stump 1.0.0-beta.95, the release the test Stumps run). 0.9.17 said
+build 90 in this changelog but still carried 88 in the app.
 - **Private messages on a Stump: one thread per person.** Until now every
   private message on a Stump, from everyone, was in one *DMs* pane, and a
   reply went to whoever wrote the selected line. Now, after the rooms, each
