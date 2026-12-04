@@ -28,7 +28,7 @@ msgs = [dict(id=1, outgoing=0, content="→ #lxmf", title=""),
         dict(id=11, outgoing=0, content="<alice> still here", title="#lora-mesh")]
 filed = [(m["id"], r, p) for m, r, p in stump.file_messages(msgs)]
 check((1, "lora-mesh", "room") in filed and (2, "lora-mesh", "room") in filed, "a room's lines and its landing line (#lxmf is #lora-mesh)")
-check((3, None, "dm") in filed and (7, "lora-mesh", "dm") in filed, "DMs in, and /msg out, go to the private messages")
+check((3, "bob", "dm") in filed and (7, "bob", "dm") in filed, "DMs in, and /msg out, go to the private messages with bob")
 check((4, "lora-mesh", "room") in filed and (5, "lora-mesh", "room") in filed, "a refused /join stays where we were")
 check((9, "jardin", "room") in filed and (10, "jardin", "room") in filed, "after → #jardin our lines are #jardin's")
 check((11, "lora-mesh", "room") in filed, "a batch titled with another room is that room's, wherever we are")
@@ -94,8 +94,9 @@ chat = ChatScreen(app, stp); app.push(chat); app.render()
 ids = lambda: [m["id"] for m in chat._messages()]
 check(chat.shown_view() == "jardin", "opens on the room the Stump has us in")
 check(ids() == [8, 9, 10], "... and shows only that room's lines")
-check(("←→", "rooms") in chat.hints, "hint: ←/→ for rooms")
-check(chat.rooms() == ["main", "lora-mesh", "jardin", stump.DM_VIEW], "pills: its rooms, then the private messages")
+check(("←→", "rooms & DMs") in chat.hints, "hint: ←/→ for rooms and DMs")
+check(chat.rooms() == ["main", "lora-mesh", "jardin", stump.dm_view("bob"), stump.NEW_DM],
+      "pills: its rooms, then one per person written with, then + new DM")
 chat.handle("left")
 check(chat.shown_view() == "lora-mesh" and sorted(ids()) == [1, 2, 4, 5, 6, 11], "← shows #lora-mesh's lines at once")
 chat.handle("left")
@@ -112,11 +113,13 @@ ns.update(stump.parse_message("⊘ #lora-mesh minted — verified identity first
 app.render()
 check(chat.shown_view() == "main" and "verified identity first" in app.toast_text, "refused: back where it has us, and why")
 chat.handle("left")
-check(chat.shown_view() == stump.DM_VIEW and sorted(ids()) == [3, 7], "← from the first room: the private messages")
+check(chat.shown_view() == stump.NEW_DM and ids() == [], "← from the first room: + new DM (the end of the row)")
+chat.handle("left")
+check(chat.shown_view() == stump.dm_view("bob") and sorted(ids()) == [3, 7], "← again: the private messages with bob")
 chat.pending = None
 check(("A", "reply") in chat.hints, "hint: A replies to a DM")
-chat.sel_id = 3; chat.handle("a")
-check(isinstance(app.current, Compose) and "bob" in app.current.title, "A on bob's DM: write to bob")
+chat.sel_id = 7; chat.handle("a")
+check(isinstance(app.current, Compose) and "bob" in app.current.title, "A on our own line in bob's thread: still to bob")
 seen = []
 orig = ChatScreen._layout
 def spy(self, m, f, maxw, is_stump, room_label=True, part=None):
@@ -128,12 +131,12 @@ sent.clear(); app.current.on_done("on my way"); app.pop()
 check(sent == [(stp, "/msg bob on my way")], "... sent as /msg bob")
 c.store.add_message(stp, True, "/msg bob on my way", "delivered", ts=time.time())
 c.store.add_message(stp, False, "[DM] <R36-Operator>: on my way", "received", ts=time.time() + 0.01, unread=True)
-chat.view = stump.DM_VIEW; seen.clear(); app.render()
+chat.view = stump.dm_view("bob"); seen.clear(); app.render()
 ChatScreen._layout = orig
 check(any(c == "/msg bob on my way" for _, c in seen) and not any("[DM] <" in c and "on my way" in c for _, c in seen),
       "our DM shows once in the private messages")
-chat.handle("right")
-check(chat.shown_view() == "main", "→ from the private messages: back to the first room")
+chat.handle("right"); chat.handle("right")
+check(chat.shown_view() == "main", "→ past + new DM: back to the first room")
 for size in ((640, 480), (720, 720)):
     a2 = App(c, size=size); a2.push(ChatScreen(a2, stp)); a2.render(); a2.switch_tab(1); a2.render()
 check(True, "draws at 640x480 and 720x720")

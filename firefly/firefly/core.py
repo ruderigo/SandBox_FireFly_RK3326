@@ -435,6 +435,20 @@ class Core:
     def is_stump(self, peer_hex):
         return peer_hex in self.stumps
 
+    def fireflies_named(self, nick):
+        """The people whose announce this handheld has heard that a Stump would call nick:
+        [(address, how)], how "tag" (the name carries a tag made from that address: it is
+        them) before "name" (their display name only, which anyone can announce)."""
+        out = []
+        for p in self.store.peers("lxmf"):
+            h = p["hash"]
+            if h == getattr(self.local, "hash", b"").hex() or self.is_stump(h) or h in self._blocked:
+                continue
+            how = stump.matches_stump_name(nick, p.get("name"), h)
+            if how and p.get("name"):
+                out.append((h, how))
+        return sorted(out, key=lambda x: x[1] != "tag")
+
     def _on_propagation_announce(self, dest_hash, app_data, identity=None):
         if not LXMF.pn_announce_data_is_valid(app_data):
             return

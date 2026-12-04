@@ -55,6 +55,10 @@ jobs:
         timeout-minutes: 2
         run: python tests/run_rooms.py
 
+      - name: Private messages on a Stump, one thread per person
+        timeout-minutes: 2
+        run: python tests/run_dm_threads.py
+
       - name: Voice notes follow a USB sound device
         timeout-minutes: 2
         run: python tests/run_audio_out.py
