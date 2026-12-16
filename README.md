@@ -252,8 +252,16 @@ rooms as pills under the header (how many are in each, *minted* or
 outlined. **←/→** moves between them and shows that room's lines at once;
 when you stop on one for a second FireFly sends one `/join`, and the pill
 reads `…` until the Stump has you there (or says why not). After the
-rooms, **DMs**: the Stump's private messages to you, with how many are new;
-A on one answers its author (`/msg`), START writes to anyone.
+rooms, one pill per person you have private messages with (**DM·zoe**,
+with how many are new): only what the two of you wrote, and A or START
+always answers that person. Last, **+ new DM**: A lists who is in your room
+now (FireFly asks the Stump `/names` once) and who else it has shown you,
+with where and when; pick one, or type a name. In a person's thread, Y
+offers **Write directly** when this handheld has heard their FireFly: it
+opens the ordinary chat with them, off the Stump. When their Stump name
+carries a tag made from their address (`Rod-k7q2`) it can only be them;
+when it is their display name alone, FireFly asks first and shows the
+address to check, since anyone can announce a name.
 
 ## Sound
 
@@ -307,7 +315,7 @@ device report (`deploy/device_report.sh`) lists which are there.
 
 | Button | Lists | Chat | Keyboard |
 |---|---|---|---|
-| D-pad | move | scroll (a Stump: ←/→ its rooms, then its DMs) | move |
+| D-pad | move | scroll (a Stump: ←/→ its rooms, then one DM per person, then + new DM) | move |
 | A | open / select | write | type key |
 | B | back | back | delete |
 | X | tab action (new chat / save / sync) | quick replies | space |

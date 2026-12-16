@@ -373,9 +373,12 @@ class ChatScreen(Screen):
         self.joining = None       # (room, since, the refusal known before): a /join on its way
         self.pending = None       # (room, at): picked with ←/→; joined once the choice rests a second
         self._part = {}           # message id -> "room" | "dm": which lines of it this view shows
-        # Private messages not seen yet: newer than the newest message already read when opened.
+        # Private messages not seen yet, per person: newer than the newest message already
+        # read when the chat opened, or than when that person's thread was last on screen.
         read = [m["ts"] for m in app.core.store.messages(peer) if not m["unread"]]
-        self.dm_seen = max(read) if read else 0.0
+        self.dm_seen0 = max(read) if read else 0.0
+        self.dm_seen = {}         # dm_key -> time their thread was last shown
+        self.new_dm = None        # (key, name): someone picked to write to, no message yet
 
     @property
     def title(self):
@@ -389,12 +392,42 @@ class ChatScreen(Screen):
         view = self.shown_view()
         out, self._part = [], {}
         self._echoes = {}
-        for m, room, part in stump.file_messages(msgs, self._me(), self._echoes):
-            if (part == "dm") if view == stump.DM_VIEW else (part == "room" and (room or self._first_room()) == view):
+        key = stump.dm_view_key(view)
+        for m, where, part in stump.file_messages(msgs, self._me(), self._echoes):
+            if (part == "dm" and where == key) if key is not None else (
+                    part == "room" and (where or self._first_room()) == view):
                 if m["id"] not in self._part:
                     out.append(m)
                 self._part[m["id"]] = part
         return out
+
+    @staticmethod
+    def _is_room(view):
+        return view is not None and not stump.is_dm_view(view) and view not in (stump.DM_VIEW, stump.NEW_DM)
+
+    def dm_threads(self):
+        """The private conversations on this Stump, newest first, with the one just picked."""
+        threads = stump.dm_threads(self.app.core.store.messages(self.peer), self._me())
+        if self.new_dm and self.new_dm[0] not in {t["key"] for t in threads}:
+            threads.insert(0, {"key": self.new_dm[0], "name": self.new_dm[1], "ts": time.time()})
+        return threads
+
+    def thread_name(self, view=None):
+        """Who the private conversation on screen is with, as they write their name."""
+        key = stump.dm_view_key(view or self.shown_view())
+        if key is None:
+            return None
+        return next((t["name"] for t in self.dm_threads() if t["key"] == key), key or "someone")
+
+    def open_thread(self, name):
+        """Show the private conversation with name (a new one if there is none yet)."""
+        name = name.strip().lstrip("~@%")
+        if not name:
+            return
+        key = stump.dm_key(name)
+        if key not in {t["key"] for t in stump.dm_threads(self.app.core.store.messages(self.peer), self._me())}:
+            self.new_dm = (key, name)
+        self.view, self.pending, self.sel_id, self.offset = stump.dm_view(name), None, None, 0
 
     # ------------------------------------------------ a Stump's rooms
     def _ns(self):
@@ -417,9 +450,9 @@ class ChatScreen(Screen):
         here = self._first_room()
         if here not in names:
             names.append(here)
-        if self.view and self.view != stump.DM_VIEW and self.view not in names:
+        if self._is_room(self.view) and self.view not in names:
             names.append(self.view)
-        return names + [stump.DM_VIEW]
+        return names + [stump.dm_view(t["name"]) for t in self.dm_threads()] + [stump.NEW_DM]
 
     JOIN_REST_S = 1.0
 
@@ -442,7 +475,7 @@ class ChatScreen(Screen):
             elif time.time() - since > 120:
                 self.joining = None
                 self.app.toast(f"No answer from the Stump about #{room} yet", 4)
-        if (self.view is not None and self.view != stump.DM_VIEW and ns and ns.room
+        if (self._is_room(self.view) and ns and ns.room
                 and stump.room_name(ns.room) == self.view and not self.joining):
             self.view = None                            # there now: follow the Stump again
         return self.view or self._first_room()
@@ -456,28 +489,40 @@ class ChatScreen(Screen):
         ns = self._ns()
         self.view = target
         self.pending = None
-        if target == stump.DM_VIEW:
+        if not self._is_room(target):
             return
         if not ns or not ns.room or stump.room_name(ns.room) != target:
             self.pending = (target, time.time())         # its lines at once; the /join when the choice rests
         else:
             self.view, self.joining = None, None
 
-    def _dm_author(self, m):
-        if m is None or m["outgoing"]:
-            mm = stump._MSG_CMD.match((m or {}).get("content") or "")
-            return ((m or {}).get("content") or "").split()[1] if mm else None
-        return next((p["author"] for p in stump.parse_message(m["content"] or "", m["title"] or "")
-                     if p["kind"] == "dm"), None)
+    def _compose_dm(self, who):
+        self.app.push(Compose(self.app, f"Private to {who} (on {self.title})",
+                              lambda t, who=who: self._send(f"/msg {who} {t}")))
 
-    def _compose_dm(self, m=None):
-        who = self._dm_author(m)
-        if who:
-            self.app.push(Compose(self.app, f"Private to {who} (on {self.title})",
-                                  lambda t, who=who: self._send(f"/msg {who} {t}")))
-        else:
-            self.app.push(Compose(self.app, "Private message: /msg <name> <text>", lambda t: self._send(t),
-                                  initial="/msg "))
+    def pick_someone(self):
+        self.app.push(DmPicker(self.app, self))
+
+    def _direct_items(self, who):
+        """Write to them directly, off the Stump, when this handheld has heard their FireFly."""
+        core, items = self.app.core, []
+        found = core.fireflies_named(who)
+        for h, how in found:
+            label = f"Write directly to {who}" + (f" {D.short_hash(h)}" if len(found) > 1 else "")
+            items.append((label + ("" if how == "tag" else "?"), lambda h=h, how=how: self._go_direct(who, h, how)))
+        return items
+
+    def _go_direct(self, who, h, how):
+        if how == "tag":
+            self.app.pop(); self.app.push(ChatScreen(self.app, h))
+            return
+        p = self.app.core.store.peer(h) or {}
+
+        def go():
+            self.app.pop(); self.app.push(ChatScreen(self.app, h))
+        self.app.confirm(f"Is {who} {peer_label(p, h)}?",
+                         f"Only the name matches: anyone can announce it. Address {D.spaced_hash(h)}. "
+                         "Check it with them before writing anything private.", "Write", go)
 
     def _selected(self, msgs):
         if not msgs:
@@ -501,9 +546,13 @@ class ChatScreen(Screen):
         msgs = self._messages()
         m = self._selected(msgs)
         h = [("↑↓", "select")]
-        stump_dm = self.app.core.is_stump(self.peer) and self.shown_view() == stump.DM_VIEW
-        if self.app.core.is_stump(self.peer):
-            h.append(("←→", "rooms"))
+        is_st = self.app.core.is_stump(self.peer)
+        view = self.shown_view() if is_st else None
+        stump_dm = is_st and stump.is_dm_view(view)
+        if is_st:
+            h.append(("←→", "rooms & DMs"))
+        if is_st and view == stump.NEW_DM:
+            return h + [("A", "choose someone"), ("Y", "menu"), ("B", "back")]
         if m is not None and m.get("audio_mode") is not None:
             playing = self.app.player.busy() and self.app.player.playing_id == m["id"]
             h.append(("A", "stop" if playing else "play"))
@@ -538,12 +587,14 @@ class ChatScreen(Screen):
             self.sel_id = None
         elif action in ("left", "right") and core.is_stump(self.peer):
             self.switch_room(-1 if action == "left" else 1)
-        elif action in ("a", "start") and core.is_stump(self.peer) and self.shown_view() == stump.DM_VIEW:
+        elif action in ("a", "start", "x") and core.is_stump(self.peer) and self.shown_view() == stump.NEW_DM:
+            self.pick_someone()
+        elif action in ("a", "start") and core.is_stump(self.peer) and stump.is_dm_view(self.shown_view()):
             m = self._selected(msgs)
             if action == "a" and m is not None and m.get("audio_mode") is not None:
                 self.play(m)
             else:
-                self._compose_dm(m if action == "a" or self.sel_id is not None else None)
+                self._compose_dm(self.thread_name())
         elif action == "a":
             m = self._selected(msgs)
             if m is None:
@@ -566,12 +617,16 @@ class ChatScreen(Screen):
                          ("Delete the selected message", lambda m=m: self._delete_message(m))] + items
             # Record a voice note: to this person; through a Stump, to someone on it (a DM).
             if core.is_stump(self.peer):
-                who = self._dm_author(m) if self.shown_view() == stump.DM_VIEW else None
+                who = self.thread_name()
+                first = [("Private message to someone…", self.pick_someone),
+                         ("Voice note to someone on this Stump…", lambda: self.app.push(Compose(
+                             self.app, "Voice note to (their name on this Stump)",
+                             lambda t: self.app.push(RecordScreen(self.app, self.peer, t.strip().lstrip("~"))))))]
                 if who:
-                    items.insert(0, (f"Voice note to {who}", lambda w=who: self.app.push(RecordScreen(self.app, self.peer, w))))
-                items.insert(1 if who else 0, ("Voice note to someone on this Stump…", lambda: self.app.push(Compose(
-                    self.app, "Voice note to (their name on this Stump)",
-                    lambda t: self.app.push(RecordScreen(self.app, self.peer, t.strip().lstrip("~")))))))
+                    first = ([(f"Voice note to {who}", lambda w=who: self.app.push(RecordScreen(self.app, self.peer, w)))]
+                             + self._direct_items(who)
+                             + [("Private message to someone else…", self.pick_someone)])
+                items = first + items
             else:
                 items.insert(0, ("Record a voice note", lambda: self.app.push(RecordScreen(self.app, self.peer))))
             if core.store.voice_notes(self.peer, 1):     # before the destructive ones, which stay last
@@ -633,7 +688,10 @@ class ChatScreen(Screen):
         if not msgs:
             empty = "Say hello: press START to write, X for quick replies."
             if core.is_stump(self.peer):
-                empty = ("No private messages here yet. START: /msg someone." if self.shown_view() == stump.DM_VIEW
+                view = self.shown_view()
+                empty = (f"Nothing between you and {self.thread_name()} yet. START to write."
+                         if stump.is_dm_view(view) else
+                         "A: choose someone on this Stump to write to." if view == stump.NEW_DM
                          else "Nothing said in this room yet. START to write.")
             D.text(surf, f.mono, empty, (W // 2, H // 2), T.MUTED, center=True)
         else:
@@ -686,14 +744,20 @@ class ChatScreen(Screen):
         shown = self.shown_view()
         here = self._first_room()
         joining = self.joining[0] if self.joining else (self.pending[0] if self.pending else None)
-        if shown == stump.DM_VIEW:
-            self.dm_seen = time.time()
-        unread_dm = sum(1 for m, _, part in stump.file_messages(self.app.core.store.messages(self.peer), self._me())
-                        if part == "dm" and not m["outgoing"] and m["ts"] > self.dm_seen)
+        if stump.is_dm_view(shown):
+            self.dm_seen[stump.dm_view_key(shown)] = time.time()
+        unread = {}
+        for m, key, part in stump.file_messages(self.app.core.store.messages(self.peer), self._me()):
+            if part == "dm" and not m["outgoing"] and m["ts"] > self.dm_seen.get(key, self.dm_seen0):
+                unread[key] = unread.get(key, 0) + 1
+        names = {stump.dm_view(t["name"]): t["name"] for t in self.dm_threads()}
         pills = []
         for r in self.rooms():
-            if r == stump.DM_VIEW:
-                label = "DMs" + (f" {unread_dm}" if unread_dm else "")
+            if stump.is_dm_view(r):
+                n = unread.get(stump.dm_view_key(r), 0)
+                label = "DM·" + names.get(r, stump.dm_view_key(r) or "someone") + (f" {n}" if n else "")
+            elif r == stump.NEW_DM:
+                label = "+ new DM"
             else:
                 info = (ns.rooms.get(r) if ns else None) or {}
                 label = "#" + r
@@ -715,7 +779,7 @@ class ChatScreen(Screen):
         for r, label, w in pills:
             if x + w > 0 and x < W:
                 rect = pygame.Rect(x, y + 1, w, h)
-                dm = r == stump.DM_VIEW
+                dm = not self._is_room(r)
                 lit = r == shown
                 accent = T.DM_BODY if dm else T.EMBER
                 if lit:
@@ -742,16 +806,19 @@ class ChatScreen(Screen):
                     continue
                 if k in echo:
                     continue                           # the Stump's confirmation of a DM we sent
-                if part == "dm" and parsed["kind"] == "dm" and not parsed.get("voice"):
-                    # In the private messages "[DM]" says nothing: who it's from, then what they said.
-                    lines.append((f.mono_small, parsed["author"], T.DM_NICK))
-                    lines += [(f.body, ln, T.TEXT) for ln in D.wrap(f.body, parsed["text"], maxw - 20)]
+                if part == "dm" and parsed["kind"] == "dm":
+                    # One person's private messages: their lines only, without "[DM] <them>:"
+                    # (the thread is with them); a voice note's own row says what it is.
+                    key = stump.dm_view_key(self.shown_view()) if hasattr(self, "shown_view") else None
+                    if key is not None and stump.dm_key(parsed["author"]) != key:
+                        continue
+                    if not parsed.get("voice"):
+                        lines += [(f.body, ln, T.TEXT) for ln in D.wrap(f.body, parsed["text"], maxw - 20)]
                     continue
                 lines += [(f.body, ln, c) for ln, c in _stump_render(parsed, f, maxw - 20)]
         elif is_stump and out and stump.dm_target(m["content"]):
-            who, text = stump.dm_target(m["content"])   # our "/msg zoe hi": shown as the DM it is
-            lines = [(f.mono_small, f"to {who}", T.DM_NICK)]
-            lines += [(f.body, ln, T.TEXT) for ln in D.wrap(f.body, text, maxw - 20)] if text else []
+            _, text = stump.dm_target(m["content"])   # our "/msg zoe hi": what we said, in zoe's thread
+            lines = [(f.body, ln, T.TEXT) for ln in D.wrap(f.body, text, maxw - 20)] if text else []
         elif m["content"] and not out and m.get("renderer") in (1, 2, 3):
             lines = _formatted(m["content"], m["renderer"], f, maxw - 20)
         elif m["content"]:
@@ -816,6 +883,91 @@ class ChatScreen(Screen):
                 D.text(surf, f.mono_small, mark, (rect.right - 10, yy), mcol, right=True)
         _ = lh
         return h, paint
+
+
+class DmPicker(Screen):
+    """Who to write to on a Stump: who is in our room now (its answer to /names, asked
+    once when this opens), then whoever else it has shown us (what it already sent,
+    newest first), then a name typed by hand."""
+    hints = [("A", "write"), ("B", "back"), ("↑↓", "move")]
+
+    def __init__(self, app, chat):
+        super().__init__(app)
+        self.chat, self.sel = chat, 0
+        self.room = chat._first_room()
+        self.asked = time.time()
+        app.core.send(chat.peer, "/names", "opportunistic")
+        self.title = f"{chat.title} · New private message"
+
+    def rows(self):
+        """[(kind, name, note)]: kind "h" a heading, "p" a person, "t" type a name."""
+        core, chat = self.app.core, self.chat
+        msgs = core.store.messages(chat.peer)
+        me = stump.dm_key(chat._me() or "")
+        at, here = stump.names_answer(msgs, self.room)
+        here = [n for n in here if stump.dm_key(n) != me]
+        out = [("h", f"HERE IN #{self.room}", "")]
+        if at is None or at < self.asked - 1:
+            out.append(("n", "asking the Stump who is here…" if at is None else "asking again…", ""))
+        out += [("p", n, "") for n in sorted(here, key=str.lower)]
+        if at is not None and at >= self.asked - 1 and not here:
+            out.append(("n", "nobody else", ""))
+        keys = {stump.dm_key(n) for n in here}
+        now = time.time()
+        seen = [v for k, v in stump.people_seen(msgs, chat._me()).items() if k not in keys]
+        if seen:
+            out.append(("h", "SEEN ON THIS STUMP", ""))
+            out += [("p", v["name"], f"{v['what']} · {D.ago(v['ts'], now)}")
+                    for v in sorted(seen, key=lambda v: -v["ts"])]
+        out.append(("t", "Type a name…", ""))
+        return out
+
+    def _choosable(self, rows):
+        return [i for i, r in enumerate(rows) if r[0] in ("p", "t")]
+
+    def handle(self, action):
+        rows = self.rows()
+        ok = self._choosable(rows)
+        self.sel = min(self.sel, len(ok) - 1)
+        if action in ("up", "down"):
+            self.sel = (self.sel + (1 if action == "down" else -1)) % len(ok)
+        elif action in ("a", "start"):
+            kind, name, _ = rows[ok[self.sel]]
+            if kind == "t":
+                self.app.push(Compose(self.app, "Their name on this Stump",
+                                      lambda t: (self.app.pop(), self.chat.open_thread(t)), send_label="OPEN"))
+            else:
+                self.app.pop()
+                self.chat.open_thread(name)
+        elif action == "b":
+            self.app.pop()
+
+    def draw(self, surf, f):
+        W, H = surf.get_size()
+        self.app.draw_header(surf, f)
+        rows = self.rows()
+        ok = self._choosable(rows)
+        self.sel = max(0, min(self.sel, len(ok) - 1))
+        cur = ok[self.sel] if ok else -1
+        lh = f.line + 8
+        top = self.app.content_top + 4
+        visible = max(1, (H - top - f.line - 12) // lh)
+        start = max(0, min(cur - visible // 2, len(rows) - visible))
+        y = top
+        for i, (kind, name, note) in enumerate(rows[start:start + visible], start=start):
+            if kind == "h":
+                D.text(surf, f.mono_small, name, (14, y + 6), T.EMBER)
+            elif kind == "n":
+                D.text(surf, f.mono_small, "  " + name, (14, y + 6), T.MUTED)
+            else:
+                rect = pygame.Rect(8, y, W - 16, lh - 4)
+                D.box(surf, rect, T.ROW_HOVER if i == cur else T.SIDEBAR, 6, T.EMBER if i == cur else None)
+                D.text(surf, f.mono, D.ellipsize(f.mono, name, W // 2), (rect.x + 10, rect.y + 2),
+                       T.EMBER_BRIGHT if i == cur else (T.MUTED if kind == "t" else T.DM_NICK))
+                if note:
+                    D.text(surf, f.mono_small, D.ellipsize(f.mono_small, note, W // 2 - 30),
+                           (rect.right - 10, rect.y + 6), T.MUTED, right=True)
+            y += lh
 
 
 def _message_details(core, m):

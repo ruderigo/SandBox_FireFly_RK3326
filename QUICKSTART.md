@@ -56,7 +56,7 @@ everything FireFly does.
 
 | Button | What it does |
 |---|---|
-| D-pad | Move. In a Stump: ←/→ its rooms, then its DMs |
+| D-pad | Move. In a Stump: ←/→ its rooms, then one DM per person, then *+ new DM* |
 | A | Open, select. In a chat: details, play a voice note, reply to a DM |
 | B | Back |
 | START | Write a message |

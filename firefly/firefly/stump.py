@@ -257,8 +257,29 @@ class NodeState:
 
 
 # ---------------------------------------------------------------- one room at a time
-DM_VIEW = "\x00dm"                 # the private messages' pane (not a room name)
+DM_VIEW = "\x00dm"                 # the private messages' pane (not a room name), up to 0.9.17
+DM_THREAD = "\x00dm:"              # one person's private messages: DM_THREAD + dm_key(their name)
+NEW_DM = "\x00new"                 # the "+ new DM" pill: choose someone to write to
 _MSG_CMD = re.compile(r"^/(msg|m|query)\s+\S+", re.I)
+
+
+def dm_key(nick):
+    """Who a private conversation is with, as a key: a Stump's names are the same person
+    whatever their case ("FireFlyAndroid" answers "/msg fireflyandroid"); "~" (a mesh user)
+    and "@" / "%" (an operator, a moderator in /names) are marks, not part of the name."""
+    return (nick or "").strip().lstrip("~@%").lower()
+
+
+def dm_view(nick):
+    return DM_THREAD + dm_key(nick)
+
+
+def is_dm_view(view):
+    return isinstance(view, str) and view.startswith(DM_THREAD)
+
+
+def dm_view_key(view):
+    return view[len(DM_THREAD):] if is_dm_view(view) else None
 
 
 def dm_target(content):
@@ -272,11 +293,13 @@ def dm_target(content):
 
 def file_messages(msgs, me=None, echoes=None):
     """Which room each stored message of a Stump conversation belongs to, as the
-    Stump's chat page shows one room at a time. Returns [(message, room, part)],
-    part "room" or "dm"; a message carrying both room lines and DMs is listed
-    once for each. A batch titled #room is that room's; everything else (our
-    own lines, the Stump's answers) is in the room we were in then, followed
-    from the Stump's own "→ #room" and "= #room" lines."""
+    Stump's chat page shows one room at a time. Returns [(message, where, part)]:
+    part "room" with where the room, or part "dm" with where the dm_key of the person
+    the private message is with ("" when a voice note didn't say who). A message
+    carrying room lines and DMs, or DMs from several people, is listed once for each.
+    A batch titled #room is that room's; everything else (our own lines, the Stump's
+    answers) is in the room we were in then, followed from the Stump's own "→ #room"
+    and "= #room" lines."""
     out, here, sent = [], None, []
     for m in msgs:
         content, title = m.get("content") or "", m.get("title") or ""
@@ -284,7 +307,7 @@ def file_messages(msgs, me=None, echoes=None):
             t = dm_target(content)
             if t and t[1]:
                 sent.append(t[1])                      # its echo is coming back: "[DM] <us>: <text>"
-            out.append((m, here, "dm" if t else "room"))
+            out.append((m, dm_key(t[0]), "dm") if t else (m, here, "room"))
             continue
         items = parse_message(content, title) if content else []
         # The Stump confirms a DM we sent with our own line ("[DM] <us>: hi"):
@@ -295,7 +318,7 @@ def file_messages(msgs, me=None, echoes=None):
                 continue
             if it["text"] in sent:
                 sent.remove(it["text"]); mine.add(k)
-            elif me and it["author"] == me:
+            elif me and dm_key(it["author"]) == dm_key(me):
                 mine.add(k)
         if mine:
             if echoes is not None:
@@ -308,11 +331,140 @@ def file_messages(msgs, me=None, echoes=None):
             if it["kind"] in ("moved", "already_in"):
                 here = it["room"]
         dms = [it for it in items if it["kind"] == "dm"]
-        if dms or (m.get("audio_mode") is not None and not titled):
-            out.append((m, None, "dm"))
+        for key in dict.fromkeys(dm_key(it["author"]) for it in dms):
+            out.append((m, key, "dm"))
+        if not dms and m.get("audio_mode") is not None and not titled:
+            out.append((m, "", "dm"))
         if len(dms) < len(items) or not items and not (m.get("audio_mode") is not None and not titled):
             out.append((m, titled or here, "room"))
     return out
+
+
+def dm_threads(msgs, me=None):
+    """The private conversations on a Stump, newest first: [{"key", "name", "ts"}].
+    "name" is how they write their own name when they have written to us (else as we
+    wrote it); "ts" the time of the newest message either way."""
+    threads = {}
+    for m, key, part in file_messages(msgs, me):
+        if part != "dm":
+            continue
+        t = threads.setdefault(key, {"key": key, "name": "", "ts": 0, "theirs": False})
+        t["ts"] = max(t["ts"], m.get("ts") or 0)
+        if m.get("outgoing"):
+            if not t["theirs"]:
+                t["name"] = (dm_target(m.get("content")) or (key, ""))[0]
+        else:
+            for it in parse_message(m.get("content") or "", m.get("title") or ""):
+                if it["kind"] == "dm" and dm_key(it["author"]) == key:
+                    t["name"], t["theirs"] = it["author"], True
+    for t in threads.values():
+        t.pop("theirs")
+        t["name"] = t["name"] or t["key"] or "someone"
+    return sorted(threads.values(), key=lambda t: -t["ts"])
+
+
+def names_answer(msgs, room):
+    """The Stump's newest answer to /names for this room: (time, [names]) or (None, [])."""
+    room = room_name(room) if room else room
+    for m in reversed(msgs):
+        if m.get("outgoing"):
+            continue
+        for it in parse_message(m.get("content") or "", m.get("title") or ""):
+            if it["kind"] == "names" and it["room"] == room:
+                return m.get("ts"), [n.lstrip("~@%") for n in it["names"] if n.lstrip("~@%")]
+    return None, []
+
+
+def people_seen(msgs, me=None):
+    """Who the Stump has shown us, from what it already sent (no question asked):
+    {dm_key: {"name", "ts", "what"}}, the newest sighting of each. "what" says where:
+    "wrote in #lxmf", "joined #main", "wrote to you", "in #main" (a /names answer)."""
+    seen, mk = {}, dm_key(me) if me else None
+    here = None
+
+    def saw(nick, ts, what):
+        nick = (nick or "").strip().lstrip("~@%")
+        k = dm_key(nick)
+        if not k or k == mk:
+            return
+        if k not in seen or ts >= seen[k]["ts"]:
+            seen[k] = {"name": nick, "ts": ts, "what": what}
+
+    for m in msgs:
+        if m.get("outgoing"):
+            continue
+        ts, title = m.get("ts") or 0, m.get("title") or ""
+        room = room_name(title) if title.startswith("#") else None
+        for it in parse_message(m.get("content") or "", title):
+            k = it["kind"]
+            if k in ("moved", "already_in"):
+                here = it["room"]
+            where = it.get("room") or room or here
+            at = f" #{where}" if where else ""
+            if k == "msg":
+                saw(it["nick"], ts, "wrote" + (" in" + at if at else ""))
+            elif k == "action":
+                saw(it["nick"], ts, "wrote" + (" in" + at if at else ""))
+            elif k == "join":
+                saw(it["nick"], ts, "joined" + at)
+            elif k == "rename":
+                saw(it["new"], ts, "renamed" + (" in" + at if at else ""))
+            elif k == "dm" and it["author"] != me:
+                saw(it["author"].split("@", 1)[0] if "@" in it["author"] else it["author"], ts, "wrote to you")
+            elif k == "names":
+                for n in it["names"]:
+                    saw(n, ts, "in #" + it["room"])
+    return seen
+
+
+# ---------------------------------------------------------------- a Stump name -> a FireFly address
+# A Stump names a mesh user (an LXMF app such as FireFly) from its announced display name,
+# and when that name is taken adds a tag made from its LXMF address ("Rod-k7q2"), the same on
+# every Stump (Stump rrc.py: clean_nick, nick_tag, tagged_nick; rrc_mesh.py: _make_nick).
+# A tagged name therefore points at one address; an untagged one only at a display name,
+# which anyone can announce.
+_RRC_NICK = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_[]{}\\^`|"
+_TAG_CHARS = "abcdefghjkmnpqrstuvwxyz23456789"
+_MAX_NICK = 16
+
+
+def _rrc_clean(nick):
+    out = []
+    for ch in nick:
+        out.append(ch if ch in _RRC_NICK else "-")
+        if len(out) >= _MAX_NICK:
+            break
+    return "".join(out).strip("-")
+
+
+def _nick_tag(client_id, salt=0):
+    h = 0
+    for ch in str(client_id):
+        h = (h * 131 + ord(ch) + salt) & 0xFFFFFFFF
+    out = ""
+    for _ in range(4):
+        out += _TAG_CHARS[h % len(_TAG_CHARS)]
+        h //= len(_TAG_CHARS)
+    if not any(c.isdigit() for c in out):
+        out = out[:2] + _TAG_CHARS[23 + (h % 8)] + out[3]
+    return out
+
+
+def stump_names_for(display_name, lxmf_hex):
+    """(the name a Stump gives this LXMF address, [the tagged names it may give it instead])."""
+    raw = (display_name or "").strip() or ("mesh-" + lxmf_hex[:4])
+    nick = _rrc_clean(raw)[:_MAX_NICK] or ("mesh-" + lxmf_hex[:4])
+    return nick, [nick[:_MAX_NICK - 5] + "-" + _nick_tag(lxmf_hex, salt) for salt in list(range(8)) + [99]]
+
+
+def matches_stump_name(nick, display_name, lxmf_hex):
+    """"tag" when nick is this address's tagged Stump name (it can only be this address),
+    "name" when it is the name made from its display name alone, else None."""
+    k = dm_key((nick or "").split("@", 1)[0])
+    base, tagged = stump_names_for(display_name, lxmf_hex)
+    if k in (t.lower() for t in tagged):
+        return "tag"
+    return "name" if k == base.lower() else None
 
 
 def rooms_seen(filed, ns=None):
