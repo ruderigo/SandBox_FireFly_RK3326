@@ -1,8 +1,14 @@
 # Changelog
 
 ## 0.9.18 (sandbox)
-Build 95 (Stump 1.0.0-beta.95, the release the test Stumps run). 0.9.17 said
-build 90 in this changelog but still carried 88 in the app.
+Build 118 (Stump 1.0.0-beta.118). 0.9.17 said build 90 in this changelog
+but still carried 88 in the app.
+- **Checked against Stump 1.0.0-beta.118:** the tests against a real,
+  unmodified computer Stump give the same results on beta.118 as on beta.95
+  (three checks fail on both here, packed text and the first room, and
+  aren't new). A Stump's `/names` now also lists people on other Stumps of
+  the chain as `zoe@LaBuche` (beta.113): the + new DM list shows them that
+  way, and a DM to them goes through the chain.
 - **Private messages on a Stump: one thread per person.** Until now every
   private message on a Stump, from everyone, was in one *DMs* pane, and a
   reply went to whoever wrote the selected line. Now, after the rooms, each
